@@ -6,105 +6,196 @@ require_once "Parsedown.php";
 $Parsedown = new Parsedown();
 
 $repos = [
-    ["owner" => "mappls-api", "name" => "mappls-android-sdk", "branch" => "main"],
-    ["owner" => "mappls-api", "name" => "mappls-ios-sdk", "branch" => "main"],
-    ["owner" => "mappls-api", "name" => "mappls-web-map-js", "branch" => "main"],
-    ["owner" => "mappls-api", "name" => "mappls-web-plugins", "branch" => "main"],
-    ["owner" => "mappls-api", "name" => "mappls-rest-apis", "branch" => "main"],
-    ["owner" => "mappls-api", "name" => "mappls-app-widgets", "branch" => "main"],
+    "android-sdk" => ["owner" => "mappls-api", "name" => "mappls-android-sdk", "branch" => "main", "title" => "Android SDK", "description" => "Android SDK for native mobile app development with mapping features"],
+    "ios-sdk" => ["owner" => "mappls-api", "name" => "mappls-ios-sdk", "branch" => "main", "title" => "iOS SDK", "description" => "iOS SDK for native iPhone and iPad applications"],
+    "web-sdk" => ["owner" => "mappls-api", "name" => "mappls-web-map-js", "branch" => "main", "title" => "Web SDK", "description" => "JavaScript SDK for web-based interactive maps"],
+    "web-plugins" => ["owner" => "mappls-api", "name" => "mappls-web-plugins", "branch" => "main", "title" => "Web Plugins", "description" => "Additional plugins and widgets for web integration"],
+    "rest-apis" => ["owner" => "mappls-api", "name" => "mappls-rest-apis", "branch" => "main", "title" => "REST APIs", "description" => "REST API documentation for server-side integration"],
+    "app-widgets" => ["owner" => "mappls-api", "name" => "mappls-app-widgets", "branch" => "main", "title" => "App Widgets", "description" => "Ready-to-use widgets for various applications"],
 ];
 
-$selectedRepo = isset($_GET['repo']) ? intval($_GET['repo']) : -1;
+// Get the base URL for the application
+$scriptPath = dirname($_SERVER['SCRIPT_NAME']);
+$baseUrl = $scriptPath;
+if ($baseUrl === '/') {
+    $baseUrl = '';
+}
+
+// For now, use query parameters for routing
+$selectedRepoKey = isset($_GET['tab']) ? $_GET['tab'] : null;
 $file = isset($_GET['file']) ? $_GET['file'] : "README.md";
+
+// Validate repo key
+if ($selectedRepoKey && !isset($repos[$selectedRepoKey])) {
+    $selectedRepoKey = null;
+}
+
+// Ensure file has .md extension
+if ($selectedRepoKey && substr($file, -3) !== '.md') {
+    $file .= '.md';
+}
+
+$isAjax = isset($_GET['ajax']);
+
+        // Handle AJAX requests
+        if ($isAjax && $selectedRepoKey) {
+            header('Content-Type: application/json');
+            
+            if (isset($_GET['action'])) {
+                switch ($_GET['action']) {
+                    case 'getFiles':
+                        $fileTreeData = fetchRepoFileTree($repos[$selectedRepoKey]["owner"], $repos[$selectedRepoKey]["name"], $repos[$selectedRepoKey]["branch"]);
+                        echo json_encode($fileTreeData);
+                        exit;
+                        
+                    case 'getContent':
+                        $repo = $repos[$selectedRepoKey];
+                        $fullFilePath = findFileInRepo($repos[$selectedRepoKey]["owner"], $repos[$selectedRepoKey]["name"], $repos[$selectedRepoKey]["branch"], $file);
+                        
+                        if (!$fullFilePath) {
+                            echo json_encode(['error' => 'File not found: ' . $file]);
+                            exit;
+                        }
+                        
+                        $content = fetchMarkdownFromGitHub($repo["owner"], $repo["name"], $repo["branch"], $fullFilePath);
+                        
+                        // Fix internal markdown links to use query parameters with proper file resolution
+                        $content = preg_replace_callback('/\]\(([^)]+\.md)\)/i', function ($m) use ($baseUrl, $selectedRepoKey) {
+                            $linkedFile = $m[1];
+                            
+                            // Handle relative paths - just get the filename
+                            $filename = basename($linkedFile);
+                            
+                            // Remove .md extension for clean URL display
+                            $cleanFilename = preg_replace('/\.md$/i', '', $filename);
+                            
+                            return "](" . $baseUrl . "/?tab=" . $selectedRepoKey . "&file=" . urlencode($cleanFilename) . ")";
+                        }, $content);
+                        
+                        $content = preg_replace_callback('/^(#{1,6})\s+(.+)$/m', function($matches) {
+                            $level = strlen($matches[1]);
+                            $text = trim($matches[2]);
+                            $id = strtolower(preg_replace('/[^a-z0-9]+/', '-', trim($text, '-')));
+                            return $matches[1] . ' <span id="' . $id . '">' . $text . '</span>';
+                        }, $content);
+                        
+                        $htmlContent = $Parsedown->text($content);
+                        $headings = extractHeadings($content);
+                        
+                        echo json_encode([
+                            'content' => $htmlContent,
+                            'headings' => $headings,
+                            'file' => $file,
+                            'repo' => $repo
+                        ]);
+                        exit;
+                }
+            }
+            exit;
+        }
 
 function fetchRepoFileTree($owner, $repo, $branch) {
     $url = "https://api.github.com/repos/$owner/$repo/git/trees/$branch?recursive=1";
     $ctx = stream_context_create(["http" => ["user_agent" => "PHPDocsViewer"]]);
-    $json = file_get_contents($url, false, $ctx);
+    $json = @file_get_contents($url, false, $ctx);
     if (!$json) return [];
     $data = json_decode($json, true);
+    if (!isset($data["tree"])) return [];
+    
     $files = [];
+    $sections = [];
+    
     foreach ($data["tree"] as $item) {
         if ($item["type"] == "blob" 
             && preg_match('/\.md$/i', $item["path"]) 
             && stripos($item["path"], "changelog") === false
         ) {
-            $files[] = $item["path"];
+            $pathParts = explode('/', $item["path"]);
+            $filename = basename($item["path"]);
+            $cleanFilename = preg_replace('/\.md$/i', '', $filename);
+            
+            if (count($pathParts) > 1) {
+                // File is in a subdirectory
+                $section = $pathParts[0];
+                if (!isset($sections[$section])) {
+                    $sections[$section] = [];
+                }
+                $sections[$section][] = [
+                    'path' => $item["path"],
+                    'filename' => $filename,
+                    'cleanname' => $cleanFilename,
+                    'section' => $section
+                ];
+            } else {
+                // Root level file
+                $files[] = [
+                    'path' => $item["path"],
+                    'filename' => $filename,
+                    'cleanname' => $cleanFilename,
+                    'section' => null
+                ];
+            }
         }
     }
-    return $files;
+    
+    return [
+        'root_files' => $files,
+        'sections' => $sections,
+        'all_files' => array_merge($files, ...array_values($sections))
+    ];
+}
+
+function findFileInRepo($owner, $repo, $branch, $filename) {
+    $fileTreeData = fetchRepoFileTree($owner, $repo, $branch);
+    $allFiles = $fileTreeData['all_files'];
+    
+    // First try exact match
+    foreach ($allFiles as $file) {
+        if ($file['filename'] === $filename) {
+            return $file['path'];
+        }
+    }
+    
+    // If not found and doesn't end with .md, try adding .md
+    if (substr($filename, -3) !== '.md') {
+        $filename .= '.md';
+        foreach ($allFiles as $file) {
+            if ($file['filename'] === $filename) {
+                return $file['path'];
+            }
+        }
+    }
+    
+    // Try matching by clean name
+    $cleanSearchName = preg_replace('/\.md$/i', '', $filename);
+    foreach ($allFiles as $file) {
+        if ($file['cleanname'] === $cleanSearchName) {
+            return $file['path'];
+        }
+    }
+    
+    return null;
 }
 
 function fetchMarkdownFromGitHub($owner, $repo, $branch, $filePath) {
     $url = "https://raw.githubusercontent.com/$owner/$repo/$branch/$filePath";
     $ctx = stream_context_create(["http" => ["user_agent" => "PHPDocsViewer"]]);
     $content = @file_get_contents($url, false, $ctx);
-    return $content ?: "# Error\nCould not load **$filePath** from $repo.";
-}
-
-function buildFileTree($files) {
-    $tree = [];
-    foreach ($files as $file) {
-        $parts = explode('/', $file);
-        $current = &$tree;
-        for ($i = 0; $i < count($parts); $i++) {
-            $part = $parts[$i];
-            if ($i == count($parts) - 1) {
-                // It's a file
-                $current['_files'][] = ['name' => $part, 'path' => $file];
-            } else {
-                // It's a directory
-                if (!isset($current[$part])) {
-                    $current[$part] = [];
-                }
-                $current = &$current[$part];
-            }
-        }
-    }
-    return $tree;
-}
-
-function renderFileTree($tree, $repoIndex, $currentPath = '', $level = 0) {
-    $html = '';
     
-    // Sort directories first, then files
-    ksort($tree);
-    
-    foreach ($tree as $key => $value) {
-        if ($key === '_files') {
-            // Render files
-            foreach ($value as $file) {
-                $isActive = (isset($_GET['file']) && $_GET['file'] === $file['path']) ? 'active' : '';
-                $html .= '<li class="file-item ' . $isActive . '">';
-                $html .= '<a href="?repo=' . $repoIndex . '&file=' . urlencode($file['path']) . '">';
-                $html .= '<i class="icon-file"></i>' . htmlspecialchars($file['name']);
-                $html .= '</a></li>';
-            }
-        } else {
-            // Render directory
-            $html .= '<li class="folder-item">';
-            $html .= '<span class="folder-toggle" onclick="toggleFolder(this)">';
-            $html .= '<i class="icon-folder"></i>' . htmlspecialchars($key);
-            $html .= '</span>';
-            $html .= '<ul class="folder-content" style="display: none;">';
-            $html .= renderFileTree($value, $repoIndex, $currentPath . $key . '/', $level + 1);
-            $html .= '</ul></li>';
-        }
+    if (!$content) {
+        return "# Error\nCould not load **$filePath** from $repo.";
     }
     
-    return $html;
-}
-
-// Keep your original simple file listing approach
-function renderSimpleFileList($files, $repoIndex) {
-    $html = '<ul class="file-tree">';
+    $headerPattern = '/^##\s*\*\*Important Note\*\*.*?(?=^#[^#]|\Z)/ms';
+    $content = preg_replace($headerPattern, '', $content);
     
-    // Build nested structure
-    $tree = buildFileTree($files);
-    $html .= renderFileTree($tree, $repoIndex);
+    $footerPattern = '/For any queries and support, please contact:.*$/s';
+    $content = preg_replace($footerPattern, '', $content);
     
-    $html .= '</ul>';
-    return $html;
+    $content = preg_replace('/\n\s*\n\s*\n/', "\n\n", $content);
+    $content = trim($content);
+    
+    return $content;
 }
 
 function extractHeadings($markdown) {
@@ -115,7 +206,7 @@ function extractHeadings($markdown) {
         if (preg_match('/^(#{1,6})\s+(.+)$/', trim($line), $matches)) {
             $level = strlen($matches[1]);
             $text = trim($matches[2]);
-            $id = strtolower(preg_replace('/[^a-z0-9]+/', '-', $text));
+            $id = strtolower(preg_replace('/[^a-z0-9]+/', '-', trim($text, '-')));
             $headings[] = [
                 'level' => $level,
                 'text' => $text,
@@ -127,442 +218,1157 @@ function extractHeadings($markdown) {
     return $headings;
 }
 
-function renderTableOfContents($headings) {
-    if (empty($headings)) return '';
+// Get current page data for initial load
+$currentFiles = [];
+$currentContent = '';
+$currentHeadings = [];
+
+if ($selectedRepoKey) {
+    $fileTreeData = fetchRepoFileTree($repos[$selectedRepoKey]["owner"], $repos[$selectedRepoKey]["name"], $repos[$selectedRepoKey]["branch"]);
+    $currentFiles = $fileTreeData['all_files'];
+    $repo = $repos[$selectedRepoKey];
+    $fullFilePath = findFileInRepo($repos[$selectedRepoKey]["owner"], $repos[$selectedRepoKey]["name"], $repos[$selectedRepoKey]["branch"], $file);
     
-    $html = '<div class="toc-container">';
-    $html .= '<h4><i class="icon-list"></i> Table of Contents</h4>';
-    $html .= '<ul class="toc-list">';
-    
-    foreach ($headings as $heading) {
-        $indent = str_repeat('&nbsp;&nbsp;', ($heading['level'] - 1) * 2);
-        $html .= '<li class="toc-level-' . $heading['level'] . '">';
-        $html .= $indent . '<a href="#' . $heading['id'] . '">' . htmlspecialchars($heading['text']) . '</a>';
-        $html .= '</li>';
+    if ($fullFilePath) {
+        $currentContent = fetchMarkdownFromGitHub($repo["owner"], $repo["name"], $repo["branch"], $fullFilePath);
+        
+        // Process content for query parameter URLs with proper file resolution
+        $currentContent = preg_replace_callback('/\]\(([^)]+\.md)\)/i', function ($m) use ($baseUrl, $selectedRepoKey) {
+            $linkedFile = $m[1];
+            
+            // Handle relative paths - just get the filename
+            $filename = basename($linkedFile);
+            
+            // Remove .md extension for clean URL display
+            $cleanFilename = preg_replace('/\.md$/i', '', $filename);
+            
+            return "](" . $baseUrl . "/?tab=" . $selectedRepoKey . "&file=" . urlencode($cleanFilename) . ")";
+        }, $currentContent);
+        
+        $currentContent = preg_replace_callback('/^(#{1,6})\s+(.+)$/m', function($matches) {
+            $level = strlen($matches[1]);
+            $text = trim($matches[2]);
+            $id = strtolower(preg_replace('/[^a-z0-9]+/', '-', trim($text, '-')));
+            return $matches[1] . ' <span id="' . $id . '">' . $text . '</span>';
+        }, $currentContent);
+        
+        $currentHeadings = extractHeadings($currentContent);
     }
-    
-    $html .= '</ul></div>';
-    return $html;
 }
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="utf-8">
+    <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Mappls API Documentation</title>
-    
-    <!-- Daux.io inspired styles -->
+    <title><?php echo $selectedRepoKey ? $repos[$selectedRepoKey]["title"] . " - Mappls Documentation" : "Mappls API Documentation"; ?></title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <style>
-        * { box-sizing: border-box; }
-        
-        body {
+        * {
             margin: 0;
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background: #f8f9fa;
-            color: #333;
-            line-height: 1.6;
+            padding: 0;
+            box-sizing: border-box;
         }
-        
+
+        :root {
+            --primary-color: #ff6b35;
+            --primary-dark: #e85a2b;
+            --secondary-color: #2d3748;
+            --accent-color: #4299e1;
+            --bg-primary: #ffffff;
+            --bg-secondary: #f8fafc;
+            --bg-tertiary: #edf2f7;
+            --text-primary: #2d3748;
+            --text-secondary: #718096;
+            --text-muted: #a0aec0;
+            --border-color: #e2e8f0;
+            --border-light: #f1f5f9;
+            --shadow-sm: 0 1px 3px 0 rgba(0, 0, 0, 0.1), 0 1px 2px 0 rgba(0, 0, 0, 0.06);
+            --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+            --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+            --gradient-primary: linear-gradient(135deg, #ff6b35 0%, #f093fb 100%);
+            --gradient-secondary: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+        }
+
+        body {
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: var(--bg-primary);
+            color: var(--text-primary);
+            line-height: 1.6;
+            overflow-x: hidden;
+        }
+
+        /* Header Styles */
         .header {
-            background: #2c3e50;
-            color: white;
-            padding: 1rem 2rem;
-            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+            background: rgba(255, 255, 255, 0.95);
+            backdrop-filter: blur(20px);
+            border-bottom: 1px solid var(--border-light);
             position: sticky;
             top: 0;
-            z-index: 100;
+            z-index: 1000;
+            transition: all 0.3s ease;
         }
-        
-        .header h1 {
-            margin: 0;
-            font-size: 1.5rem;
-            font-weight: 300;
-        }
-        
-        .main-container {
+
+        .header-content {
+            max-width: 1400px;
+            margin: 0 auto;
+            padding: 0 24px;
             display: flex;
-            min-height: calc(100vh - 80px);
+            align-items: center;
+            justify-content: space-between;
+            height: 72px;
         }
-        
-        .sidebar {
+
+        .logo {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            text-decoration: none;
+        }
+
+        .logo img {
+            height: 32px;
+            width: auto;
+        }
+
+        .nav-tabs {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .nav-tab {
+            padding: 8px 16px;
+            border-radius: 8px;
+            text-decoration: none;
+            color: var(--text-secondary);
+            font-weight: 500;
+            font-size: 14px;
+            transition: all 0.2s ease;
+        }
+
+        .nav-tab:hover {
+            color: var(--primary-color);
+            background: rgba(255, 107, 53, 0.1);
+        }
+
+        .nav-tab.active {
+            color: var(--primary-color);
+            background: rgba(255, 107, 53, 0.1);
+        }
+
+        .search-container {
+            position: relative;
             width: 300px;
-            background: white;
-            border-right: 1px solid #e1e8ed;
-            overflow-y: auto;
-            position: sticky;
-            top: 80px;
-            height: calc(100vh - 80px);
         }
-        
+
+        .search-input {
+            width: 100%;
+            padding: 12px 16px 12px 44px;
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            font-size: 14px;
+            background: var(--bg-secondary);
+            transition: all 0.3s ease;
+        }
+
+        .search-input:focus {
+            outline: none;
+            border-color: var(--primary-color);
+            box-shadow: 0 0 0 3px rgba(255, 107, 53, 0.1);
+            background: white;
+        }
+
+        .search-icon {
+            position: absolute;
+            left: 16px;
+            top: 50%;
+            transform: translateY(-50%);
+            color: var(--text-muted);
+        }
+
+        .search-results {
+            position: absolute;
+            top: 100%;
+            left: 0;
+            right: 0;
+            background: white;
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            box-shadow: var(--shadow-lg);
+            max-height: 400px;
+            overflow-y: auto;
+            z-index: 1001;
+            margin-top: 4px;
+            display: none;
+        }
+
+        .search-result {
+            padding: 12px 16px;
+            cursor: pointer;
+            border-bottom: 1px solid var(--border-light);
+        }
+
+        .search-result:hover {
+            background: var(--bg-secondary);
+        }
+
+        .search-result:last-child {
+            border-bottom: none;
+        }
+
+        .search-result-title {
+            font-weight: 600;
+            color: var(--text-primary);
+            margin-bottom: 4px;
+        }
+
+        .search-result-path {
+            font-size: 12px;
+            color: var(--text-muted);
+        }
+
+        /* Main Layout - Always show 3 columns */
+        .main-layout {
+            display: flex;
+            min-height: calc(100vh - 72px);
+            max-width: none;
+            margin: 0;
+        }
+
+        /* Left Sidebar - Always visible */
+        .sidebar {
+            width: 280px;
+            min-width: 280px;
+            background: var(--bg-secondary);
+            border-right: 1px solid var(--border-light);
+            overflow-y: auto;
+            height: calc(100vh - 72px);
+            position: sticky;
+            top: 72px;
+        }
+
         .sidebar-header {
-            padding: 1.5rem 1rem 1rem;
-            background: #34495e;
+            padding: 24px;
+            border-bottom: 1px solid var(--border-light);
+            background: white;
+        }
+
+        .sidebar-title {
+            font-size: 18px;
+            font-weight: 700;
+            color: var(--text-primary);
+            margin-bottom: 8px;
+        }
+
+        .filter-input {
+            width: 100%;
+            padding: 8px 12px;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            font-size: 14px;
+            background: white;
+        }
+
+        .filter-input:focus {
+            outline: none;
+            border-color: var(--primary-color);
+            box-shadow: 0 0 0 2px rgba(255, 107, 53, 0.1);
+        }
+
+        .nav-section {
+            padding: 16px 0;
+        }
+
+        .nav-section-title {
+            font-size: 12px;
+            font-weight: 600;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            padding: 0 24px 12px;
+        }
+
+        .nav-list {
+            list-style: none;
+        }
+
+        .nav-item {
+            margin: 2px 16px;
+        }
+
+        .nav-link {
+            display: flex;
+            align-items: center;
+            padding: 10px 16px;
+            border-radius: 8px;
+            text-decoration: none;
+            color: var(--text-secondary);
+            font-size: 14px;
+            font-weight: 500;
+            transition: all 0.2s ease;
+        }
+
+        .nav-link:hover {
+            background: rgba(255, 107, 53, 0.1);
+            color: var(--primary-color);
+        }
+
+        .nav-link.active {
+            background: var(--primary-color);
             color: white;
             font-weight: 600;
-            margin-bottom: 0;
         }
-        
-        .repo-list {
-            list-style: none;
-            padding: 0;
-            margin: 0;
-        }
-        
-        .repo-item {
-            border-bottom: 1px solid #e1e8ed;
-        }
-        
+
         .repo-link {
             display: block;
-            padding: 0.75rem 1rem;
+            padding: 16px 24px;
             text-decoration: none;
-            color: #2c3e50;
-            background: white;
-            transition: all 0.3s ease;
-            font-weight: 500;
-        }
-        
-        .repo-link:hover {
-            background: #3498db;
-            color: white;
-        }
-        
-        .repo-link.active {
-            background: #3498db;
-            color: white;
-            border-left: 4px solid #2980b9;
-        }
-        
-        .file-tree {
-            list-style: none;
-            padding: 0;
-            margin: 0;
-            background: #f8f9fa;
-        }
-        
-        .file-tree ul {
-            list-style: none;
-            padding-left: 1rem;
-            margin: 0;
-        }
-        
-        .folder-item, .file-item {
-            border-bottom: 1px solid #e9ecef;
-        }
-        
-        .folder-toggle {
-            display: block;
-            padding: 0.5rem 1rem;
-            cursor: pointer;
-            user-select: none;
-            color: #6c757d;
-            font-weight: 500;
-        }
-        
-        .folder-toggle:hover {
-            background: #e9ecef;
-            color: #495057;
-        }
-        
-        .file-item a {
-            display: block;
-            padding: 0.5rem 1rem 0.5rem 2rem;
-            text-decoration: none;
-            color: #6c757d;
-            font-size: 0.9rem;
-        }
-        
-        .file-item a:hover {
-            background: #e9ecef;
-            color: #495057;
-        }
-        
-        .file-item.active a {
-            background: #e3f2fd;
-            color: #1976d2;
-            border-left: 3px solid #2196f3;
-        }
-        
-        .content-area {
-            flex: 1;
-            display: flex;
-        }
-        
-        .main-content {
-            flex: 1;
-            padding: 2rem;
-            min-width: 0;
-            overflow-x: auto;
-        }
-        
-        .toc-sidebar {
-            width: 250px;
-            background: white;
-            border-left: 1px solid #e1e8ed;
-            position: sticky;
-            top: 80px;
-            height: calc(100vh - 80px);
-            overflow-y: auto;
-            padding: 1rem;
-            flex-shrink: 0;
-        }
-        
-        .toc-container h4 {
-            color: #2c3e50;
-            font-size: 0.9rem;
+            color: var(--text-primary);
             font-weight: 600;
-            margin-bottom: 1rem;
-            text-transform: uppercase;
-            letter-spacing: 1px;
+            border-bottom: 1px solid var(--border-light);
+            transition: all 0.2s ease;
         }
-        
-        .toc-list {
-            list-style: none;
-            padding: 0;
-            margin: 0;
+
+        .repo-link:hover {
+            background: rgba(255, 107, 53, 0.05);
+            color: var(--primary-color);
         }
-        
-        .toc-list li {
-            margin-bottom: 0.25rem;
+
+        /* Content Area - Always in the middle */
+        .content-wrapper {
+            flex: 1;
+            background: white;
+            min-width: 0;
         }
-        
-        .toc-list a {
-            color: #6c757d;
-            text-decoration: none;
-            font-size: 0.85rem;
-            display: block;
-            padding: 0.25rem 0;
-            transition: color 0.3s ease;
+
+        .main-content {
+            padding: 32px;
+            max-width: none;
         }
-        
-        .toc-list a:hover {
-            color: #3498db;
-        }
-        
+
         .breadcrumb {
-            background: #ecf0f1;
-            padding: 0.75rem 2rem;
-            font-size: 0.9rem;
-            color: #7f8c8d;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 24px;
+            font-size: 14px;
+            color: var(--text-muted);
         }
-        
+
         .breadcrumb a {
-            color: #3498db;
+            color: var(--primary-color);
             text-decoration: none;
         }
-        
+
+        .breadcrumb a:hover {
+            text-decoration: underline;
+        }
+
+        .breadcrumb-separator {
+            color: var(--text-muted);
+        }
+
         .welcome-screen {
             text-align: center;
-            padding: 4rem 2rem;
-            color: #7f8c8d;
+            padding: 80px 32px;
         }
-        
-        .welcome-screen h2 {
-            color: #2c3e50;
-            margin-bottom: 1rem;
+
+        .welcome-title {
+            font-size: 48px;
+            font-weight: 700;
+            background: var(--gradient-primary);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            background-clip: text;
+            margin-bottom: 16px;
         }
-        
-        /* Icon styles */
-        .icon-folder:before { content: "📁 "; }
-        .icon-file:before { content: "📄 "; }
-        .icon-list:before { content: "📋 "; }
-        
-        /* Markdown content styling */
-        .markdown-content h1, .markdown-content h2, .markdown-content h3,
-        .markdown-content h4, .markdown-content h5, .markdown-content h6 {
-            color: #2c3e50;
-            margin-top: 2rem;
-            margin-bottom: 1rem;
+
+        .welcome-subtitle {
+            font-size: 20px;
+            color: var(--text-secondary);
+            margin-bottom: 48px;
         }
-        
-        .markdown-content h1 { border-bottom: 2px solid #3498db; padding-bottom: 0.5rem; }
-        .markdown-content h2 { border-bottom: 1px solid #bdc3c7; padding-bottom: 0.3rem; }
-        
-        .markdown-content pre {
-            background: #2c3e50;
-            color: #ecf0f1;
-            padding: 1rem;
-            border-radius: 4px;
-            overflow-x: auto;
+
+        .repo-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+            gap: 24px;
+            max-width: 800px;
+            margin: 0 auto;
         }
-        
+
+        .repo-card {
+            background: white;
+            border: 1px solid var(--border-color);
+            border-radius: 16px;
+            padding: 32px;
+            text-decoration: none;
+            transition: all 0.3s ease;
+            position: relative;
+            overflow: hidden;
+        }
+
+        .repo-card:hover {
+            transform: translateY(-4px);
+            box-shadow: var(--shadow-lg);
+            border-color: rgba(255, 107, 53, 0.2);
+        }
+
+        .repo-card-title {
+            font-size: 20px;
+            font-weight: 700;
+            color: var(--text-primary);
+            margin-bottom: 12px;
+        }
+
+        .repo-card-description {
+            color: var(--text-secondary);
+            line-height: 1.6;
+        }
+
+        /* Table of Contents - Always visible on the right */
+        .toc-sidebar {
+            width: 280px;
+            min-width: 280px;
+            border-left: 1px solid var(--border-light);
+            background: var(--bg-secondary);
+            padding: 32px 0;
+            height: calc(100vh - 72px);
+            overflow-y: auto;
+            position: sticky;
+            top: 72px;
+        }
+
+        .toc-wrapper {
+            padding: 0 24px;
+        }
+
+        .toc-title {
+            font-size: 12px;
+            font-weight: 700;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+            margin-bottom: 16px;
+        }
+
+        .toc-list {
+            list-style: none;
+        }
+
+        .toc-item {
+            margin-bottom: 8px;
+        }
+
+        .toc-link {
+            display: block;
+            padding: 6px 12px;
+            border-radius: 6px;
+            text-decoration: none;
+            color: var(--text-secondary);
+            font-size: 14px;
+            transition: all 0.2s ease;
+            border-left: 2px solid transparent;
+        }
+
+        .toc-link:hover {
+            background: rgba(255, 107, 53, 0.1);
+            color: var(--primary-color);
+            border-left-color: var(--primary-color);
+        }
+
+        .toc-item.level-2 .toc-link {
+            padding-left: 20px;
+            font-size: 13px;
+        }
+
+        .toc-item.level-3 .toc-link {
+            padding-left: 28px;
+            font-size: 12px;
+        }
+
+        .toc-item.level-4 .toc-link {
+            padding-left: 36px;
+            font-size: 12px;
+        }
+
+        /* Markdown Content */
+        .markdown-content {
+            line-height: 1.7;
+        }
+
+        .markdown-content h1 {
+            font-size: 32px;
+            font-weight: 700;
+            color: var(--text-primary);
+            margin: 32px 0 16px;
+            padding-bottom: 12px;
+            border-bottom: 2px solid var(--border-light);
+        }
+
+        .markdown-content h2 {
+            font-size: 24px;
+            font-weight: 600;
+            color: var(--text-primary);
+            margin: 28px 0 16px;
+            padding-bottom: 8px;
+            border-bottom: 1px solid var(--border-light);
+        }
+
+        .markdown-content h3 {
+            font-size: 20px;
+            font-weight: 600;
+            color: var(--text-primary);
+            margin: 24px 0 12px;
+        }
+
+        .markdown-content h4 {
+            font-size: 18px;
+            font-weight: 600;
+            color: var(--text-primary);
+            margin: 20px 0 8px;
+        }
+
+        .markdown-content h5, .markdown-content h6 {
+            font-size: 16px;
+            font-weight: 600;
+            color: var(--text-primary);
+            margin: 16px 0 8px;
+        }
+
+        .markdown-content p {
+            margin-bottom: 16px;
+            color: var(--text-secondary);
+        }
+
+        .markdown-content ul, .markdown-content ol {
+            margin-bottom: 16px;
+            padding-left: 24px;
+        }
+
+        .markdown-content li {
+            margin-bottom: 8px;
+            color: var(--text-secondary);
+        }
+
         .markdown-content code {
-            /* background: #ecf0f1; */
-            padding: 0.2rem 0.4rem;
-            border-radius: 3px;
-            font-size: 0.9em;
+            background: var(--bg-tertiary);
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-family: 'Monaco', 'Consolas', monospace;
+            font-size: 14px;
+            color: var(--primary-color);
         }
-        
+
+        .markdown-content pre {
+            background: var(--secondary-color);
+            color: #f8f8f2;
+            padding: 20px;
+            border-radius: 12px;
+            overflow-x: auto;
+            margin: 20px 0;
+            box-shadow: var(--shadow-md);
+        }
+
+        .markdown-content pre code {
+            background: none;
+            padding: 0;
+            color: inherit;
+        }
+
         .markdown-content blockquote {
-            border-left: 4px solid #3498db;
-            margin: 1rem 0;
-            padding: 0.5rem 1rem;
-            background: #f8f9fa;
+            border-left: 4px solid var(--primary-color);
+            background: rgba(255, 107, 53, 0.05);
+            padding: 16px 20px;
+            margin: 20px 0;
+            border-radius: 0 8px 8px 0;
         }
-        
+
+        .markdown-content a {
+            color: var(--primary-color);
+            text-decoration: none;
+            font-weight: 500;
+        }
+
+        .markdown-content a:hover {
+            text-decoration: underline;
+        }
+
         .markdown-content table {
-            border-collapse: collapse;
             width: 100%;
-            margin: 1rem 0;
+            border-collapse: collapse;
+            margin: 20px 0;
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: var(--shadow-sm);
         }
-        
-        .markdown-content th, .markdown-content td {
-            border: 1px solid #bdc3c7;
-            padding: 0.5rem;
-            text-align: left;
-        }
-        
+
         .markdown-content th {
-            background: #34495e;
-            color: white;
+            background: var(--bg-tertiary);
+            padding: 12px;
+            text-align: left;
+            font-weight: 600;
+            color: var(--text-primary);
         }
-        
-        @media (max-width: 1200px) {
-            .toc-sidebar { display: none; }
-            .main-content { min-width: auto; }
+
+        .markdown-content td {
+            padding: 12px;
+            border-bottom: 1px solid var(--border-light);
+            color: var(--text-secondary);
         }
-        
+
+        .markdown-content tr:last-child td {
+            border-bottom: none;
+        }
+
+        /* Loading States */
+        .loading {
+            display: inline-block;
+            width: 20px;
+            height: 20px;
+            border: 3px solid rgba(255, 107, 53, 0.3);
+            border-radius: 50%;
+            border-top-color: var(--primary-color);
+            animation: spin 1s ease-in-out infinite;
+        }
+
+        @keyframes spin {
+            to { transform: rotate(360deg); }
+        }
+
+        .loading-content {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+            padding: 60px;
+            color: var(--text-muted);
+        }
+
+        .slide-in {
+            animation: slideIn 0.5s ease-out;
+        }
+
+        @keyframes slideIn {
+            from {
+                opacity: 0;
+                transform: translateY(20px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        /* Mobile Responsiveness */
+        @media (max-width: 1024px) {
+            .main-layout {
+                flex-direction: column;
+            }
+            
+            .sidebar, .toc-sidebar {
+                position: relative;
+                width: 100%;
+                height: auto;
+                max-height: 300px;
+                top: 0;
+            }
+        }
+
         @media (max-width: 768px) {
-            .sidebar { width: 100%; height: auto; position: relative; }
-            .main-container { flex-direction: column; }
-            .content-area { flex-direction: column; }
+            .header-content {
+                flex-wrap: wrap;
+                height: auto;
+                padding: 16px;
+            }
+            
+            .nav-tabs {
+                width: 100%;
+                margin-top: 16px;
+                overflow-x: auto;
+                gap: 4px;
+            }
+            
+            .search-container {
+                width: 200px;
+            }
+            
+            .main-content {
+                padding: 16px;
+            }
+            
+            .welcome-title {
+                font-size: 32px;
+            }
+            
+            .repo-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+
+        .hidden {
+            display: none !important;
         }
     </style>
 </head>
 <body>
-
-<div class="header">
-    <h1>📚 Mappls API Documentation</h1>
-</div>
-
-<?php if ($selectedRepo >= 0): ?>
-<div class="breadcrumb">
-    <a href="?">Home</a> / <?php echo htmlspecialchars($repos[$selectedRepo]["name"]); ?>
-    <?php if ($file !== "README.md"): ?>
-        / <?php echo htmlspecialchars($file); ?>
-    <?php endif; ?>
-</div>
-<?php endif; ?>
-
-<div class="main-container">
-    <div class="sidebar">
-        <div class="sidebar-header">
-            📦 Repositories
+    <!-- Header -->
+    <header class="header">
+        <div class="header-content">
+            <a href="<?php echo $baseUrl; ?>/" class="logo">
+                <img src="https://developer.mappls.com/img/mappls-logo.svg" alt="Mappls API" height="32" width="121">
+            </a>
+            
+            <div class="nav-tabs">
+                <a href="<?php echo $baseUrl; ?>/" class="nav-tab <?php echo !$selectedRepoKey ? 'active' : ''; ?>">Home</a>
+                <a href="<?php echo $baseUrl; ?>/?tab=web-sdk" class="nav-tab <?php echo $selectedRepoKey === 'web-sdk' ? 'active' : ''; ?>">Web SDK</a>
+                <a href="<?php echo $baseUrl; ?>/?tab=android-sdk" class="nav-tab <?php echo $selectedRepoKey === 'android-sdk' ? 'active' : ''; ?>">Android SDK</a>
+                <a href="<?php echo $baseUrl; ?>/?tab=ios-sdk" class="nav-tab <?php echo $selectedRepoKey === 'ios-sdk' ? 'active' : ''; ?>">iOS SDK</a>
+                <a href="<?php echo $baseUrl; ?>/?tab=rest-apis" class="nav-tab <?php echo $selectedRepoKey === 'rest-apis' ? 'active' : ''; ?>">REST APIs</a>
+                <a href="https://auth.mappls.com/console" target="_blank" rel="noopener noreferrer" class="nav-tab">Login</a>
+                <a href="https://auth.mappls.com/console?process=signup" target="_blank" rel="noopener noreferrer" class="nav-tab" style="border: 1px solid #f18f4a; border-radius: 35px; color: #f18f4a; margin-right: 0; padding: 6px 25px;">Signup</a>
+            </div>
+            
+            <div class="search-container">
+                <span class="search-icon">🔍</span>
+                <input type="text" class="search-input" id="globalSearch" placeholder="Search documentation..." onkeyup="performSearch()" />
+                <div id="searchResults" class="search-results"></div>
+            </div>
         </div>
-        <ul class="repo-list">
-            <?php foreach ($repos as $i => $repo): ?>
-                <li class="repo-item">
-                    <a href="?repo=<?php echo $i; ?>" 
-                       class="repo-link <?php echo ($selectedRepo === $i) ? 'active' : ''; ?>">
-                        <?php echo htmlspecialchars($repo["name"]); ?>
-                    </a>
-                </li>
-                <?php if ($selectedRepo === $i): ?>
-                    <li>
-                        <?php 
-                        $files = fetchRepoFileTree($repo["owner"], $repo["name"], $repo["branch"]);
-                        echo renderSimpleFileList($files, $i);
-                        ?>
-                    </li>
+    </header>
+
+    <!-- Main Layout -->
+    <div class="main-layout">
+        <!-- Left Sidebar - Always visible -->
+        <nav class="sidebar">
+            <div class="sidebar-header">
+                <div class="sidebar-title">
+                    <?php echo $selectedRepoKey ? $repos[$selectedRepoKey]["title"] : "Repositories"; ?>
+                </div>
+                <?php if ($selectedRepoKey): ?>
+                    <input type="text" class="filter-input" id="folderSearch" placeholder="Filter files..." onkeyup="filterFiles()" />
                 <?php endif; ?>
-            <?php endforeach; ?>
-        </ul>
-    </div>
+            </div>
+            
+            <div class="sidebar-content">
+                <?php if (!$selectedRepoKey): ?>
+                    <!-- Repository List -->
+                    <?php foreach ($repos as $key => $repo): ?>
+                        <a href="<?php echo $baseUrl; ?>/?tab=<?php echo $key; ?>" class="repo-link">
+                            <?php echo htmlspecialchars($repo["title"]); ?>
+                        </a>
+                    <?php endforeach; ?>
+                <?php else: ?>
+                    <!-- File List -->
+                    <a href="<?php echo $baseUrl; ?>/" class="repo-link">← Back to Repositories</a>
+                    
+                    <?php 
+                    $fileTreeData = fetchRepoFileTree($repos[$selectedRepoKey]["owner"], $repos[$selectedRepoKey]["name"], $repos[$selectedRepoKey]["branch"]);
+                    
+                    // Display root files first
+                    if (!empty($fileTreeData['root_files'])): 
+                    ?>
+                        <div class="nav-section">
+                            <div class="nav-section-title">Documentation Files</div>
+                            <ul class="nav-list" id="fileList">
+                                <?php foreach ($fileTreeData['root_files'] as $fileItem): ?>
+                                    <?php
+                                    $isActive = ($file === $fileItem['filename']) ? 'active' : '';
+                                    ?>
+                                    <li class="nav-item">
+                                        <a href="<?php echo $baseUrl; ?>/?tab=<?php echo $selectedRepoKey; ?>&file=<?php echo urlencode($fileItem['cleanname']); ?>" 
+                                           class="nav-link <?php echo $isActive; ?>" 
+                                           onclick="loadFile('<?php echo addslashes($fileItem['filename']); ?>', event)">
+                                            <?php echo htmlspecialchars($fileItem['cleanname']); ?>
+                                        </a>
+                                    </li>
+                                <?php endforeach; ?>
+                            </ul>
+                        </div>
+                    <?php endif; ?>
+                    
+                    <?php 
+                    // Display sections with their files
+                    foreach ($fileTreeData['sections'] as $sectionName => $sectionFiles): 
+                    ?>
+                        <div class="nav-section">
+                            <div class="nav-section-title"><?php echo htmlspecialchars(ucfirst(str_replace('-', ' ', $sectionName))); ?></div>
+                            <ul class="nav-list">
+                                <?php foreach ($sectionFiles as $fileItem): ?>
+                                    <?php
+                                    $isActive = ($file === $fileItem['filename']) ? 'active' : '';
+                                    ?>
+                                    <li class="nav-item">
+                                        <a href="<?php echo $baseUrl; ?>/?tab=<?php echo $selectedRepoKey; ?>&file=<?php echo urlencode($fileItem['cleanname']); ?>" 
+                                           class="nav-link <?php echo $isActive; ?>" 
+                                           onclick="loadFile('<?php echo addslashes($fileItem['filename']); ?>', event)">
+                                            <?php echo htmlspecialchars($fileItem['cleanname']); ?>
+                                        </a>
+                                    </li>
+                                <?php endforeach; ?>
+                            </ul>
+                        </div>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+            </div>
+        </nav>
 
-    <div class="content-area">
-        <div class="main-content">
-            <?php
-            if ($selectedRepo >= 0) {
-                $repo = $repos[$selectedRepo];
-                $mdContent = fetchMarkdownFromGitHub($repo["owner"], $repo["name"], $repo["branch"], $file);
-
-                // Fix internal markdown links
-                $baseUrl = "?" . http_build_query(["repo" => $selectedRepo]);
-                $mdContent = preg_replace_callback('/\]\(([^)]+\.md)\)/i', function ($m) use ($baseUrl) {
-                    return "](" . $baseUrl . "&file=" . urlencode($m[1]) . ")";
-                }, $mdContent);
-
-                // Add IDs to headings for TOC linking
-                $mdContent = preg_replace_callback('/^(#{1,6})\s+(.+)$/m', function($matches) {
-                    $level = strlen($matches[1]);
-                    $text = trim($matches[2]);
-                    $id = strtolower(preg_replace('/[^a-z0-9]+/', '-', $text));
-                    return $matches[1] . ' <span id="' . $id . '">' . $text . '</span>';
-                }, $mdContent);
-
-                echo '<div class="markdown-content">' . $Parsedown->text($mdContent) . '</div>';
-            } else {
-                echo '<div class="welcome-screen">';
-                echo '<h2>Welcome to Mappls API Documentation</h2>';
-                echo '<p>Select a repository from the left sidebar to browse documentation.</p>';
-                echo '<p>Available repositories:</p>';
-                echo '<ul style="text-align: left; display: inline-block;">';
-                foreach ($repos as $repo) {
-                    echo '<li>' . htmlspecialchars($repo["name"]) . '</li>';
-                }
-                echo '</ul></div>';
-            }
-            ?>
+        <!-- Content Wrapper - Always in the middle -->
+        <div class="content-wrapper">
+            <main class="main-content" id="mainContent">
+                <?php if ($selectedRepoKey): ?>
+                    <!-- File Content -->
+                    <div class="breadcrumb">
+                        <a href="<?php echo $baseUrl; ?>/">Home</a>
+                        <span class="breadcrumb-separator">›</span>
+                        <a href="<?php echo $baseUrl; ?>/?tab=<?php echo $selectedRepoKey; ?>"><?php echo htmlspecialchars($repos[$selectedRepoKey]["title"]); ?></a>
+                        <span class="breadcrumb-separator">›</span>
+                        <span><?php echo htmlspecialchars(preg_replace('/\.md$/i', '', $file)); ?></span>
+                    </div>
+                    <div class="markdown-content slide-in">
+                        <?php echo $Parsedown->text($currentContent); ?>
+                    </div>
+                <?php else: ?>
+                    <!-- Welcome Screen -->
+                    <div class="welcome-screen slide-in">
+                        <h1 class="welcome-title">Mappls API Documentation</h1>
+                        <p class="welcome-subtitle">Explore comprehensive documentation for Mappls mapping APIs and SDKs</p>
+                        <div class="repo-grid">
+                            <?php foreach ($repos as $key => $repo): ?>
+                                <a href="<?php echo $baseUrl; ?>/?tab=<?php echo $key; ?>" class="repo-card">
+                                    <h3 class="repo-card-title"><?php echo htmlspecialchars($repo["title"]); ?></h3>
+                                    <p class="repo-card-description"><?php echo htmlspecialchars($repo["description"]); ?></p>
+                                </a>
+                            <?php endforeach; ?>
+                        </div>
+                    </div>
+                <?php endif; ?>
+            </main>
         </div>
+
+        <!-- Table of Contents - Always visible on the right -->
+        <aside class="toc-sidebar" id="tocSidebar">
+            <?php if ($selectedRepoKey): ?>
+                <div class="toc-wrapper">
+                    <h6 class="toc-title">On This Page</h6>
+                    <?php if (!empty($currentHeadings)): ?>
+                        <ul class="toc-list">
+                            <?php foreach ($currentHeadings as $heading): ?>
+                                <li class="toc-item level-<?php echo $heading['level']; ?>">
+                                    <a href="#<?php echo $heading['id']; ?>" class="toc-link" onclick="scrollToHeading('<?php echo $heading['id']; ?>')">
+                                        <?php echo htmlspecialchars($heading['text']); ?>
+                                    </a>
+                                </li>
+                            <?php endforeach; ?>
+                        </ul>
+                    <?php else: ?>
+                        <p style="padding: 16px; color: var(--text-muted); font-size: 14px;">No headings found</p>
+                    <?php endif; ?>
+                </div>
+            <?php else: ?>
+                <div class="toc-wrapper">
+                    <h6 class="toc-title">Quick Start</h6>
+                    <ul class="toc-list">
+                        <li class="toc-item"><a href="#" class="toc-link">Getting Started</a></li>
+                        <li class="toc-item"><a href="#" class="toc-link">API Reference</a></li>
+                        <li class="toc-item"><a href="#" class="toc-link">SDK Downloads</a></li>
+                        <li class="toc-item"><a href="#" class="toc-link">Examples</a></li>
+                    </ul>
+                </div>
+            <?php endif; ?>
+        </aside>
     </div>
 
-    <?php if ($selectedRepo >= 0): ?>
-    <div class="toc-sidebar">
-        <?php
-        $repo = $repos[$selectedRepo];
-        $mdContent = fetchMarkdownFromGitHub($repo["owner"], $repo["name"], $repo["branch"], $file);
-        $headings = extractHeadings($mdContent);
-        echo renderTableOfContents($headings);
-        ?>
-    </div>
-    <?php endif; ?>
-</div>
+    <script>
+        // Global variables populated by PHP
+        let currentRepoKey = '<?php echo addslashes($selectedRepoKey); ?>';
+        let currentFile = '<?php echo addslashes($file); ?>';
+        let allFiles = <?php echo json_encode($currentFiles); ?>;
+        let repos = <?php echo json_encode($repos); ?>;
+        let baseUrl = '<?php echo addslashes($baseUrl); ?>';
 
-<script>
-function toggleFolder(element) {
-    const folderContent = element.nextElementSibling;
-    const icon = element.querySelector('i');
-    
-    if (folderContent.style.display === 'none' || !folderContent.style.display) {
-        folderContent.style.display = 'block';
-        icon.textContent = '📂 ';
-    } else {
-        folderContent.style.display = 'none';
-        icon.textContent = '📁 ';
-    }
-}
+        // Dynamic file loading with AJAX
+        async function loadFile(fileName, event) {
+            if (event) {
+                event.preventDefault();
+            }
+            
+            if (!currentRepoKey) return;
+            
+            // Show loading state
+            const mainContent = document.getElementById('mainContent');
+            const cleanFileName = fileName.replace(/\.md$/i, '');
+            
+            mainContent.innerHTML = `
+                <div class="breadcrumb">
+                    <a href="${baseUrl}/">Home</a>
+                    <span class="breadcrumb-separator">›</span>
+                    <a href="${baseUrl}/?tab=${currentRepoKey}">${repos[currentRepoKey].title}</a>
+                    <span class="breadcrumb-separator">›</span>
+                    <span>${cleanFileName}</span>
+                </div>
+                <div class="loading-content">
+                    <div class="loading"></div>
+                    <span>Loading content...</span>
+                </div>`;
+            
+            try {
+                const response = await fetch(`?ajax=1&action=getContent&tab=${currentRepoKey}&file=${encodeURIComponent(fileName)}`);
+                const data = await response.json();
+                
+                if (data.error) {
+                    throw new Error(data.error);
+                }
+                
+                // Update main content
+                mainContent.innerHTML = `
+                    <div class="breadcrumb">
+                        <a href="${baseUrl}/">Home</a>
+                        <span class="breadcrumb-separator">›</span>
+                        <a href="${baseUrl}/?tab=${currentRepoKey}">${data.repo.title}</a>
+                        <span class="breadcrumb-separator">›</span>
+                        <span>${cleanFileName}</span>
+                    </div>
+                    <div class="markdown-content slide-in">
+                        ${data.content}
+                    </div>`;
+                
+                // Update TOC
+                updateTOC(data.headings);
+                
+                // Update active file in sidebar
+                updateActiveFile(fileName);
+                
+                // Update current file
+                currentFile = fileName;
+                
+                // Update URL
+                window.history.pushState(null, '', `${baseUrl}/?tab=${currentRepoKey}&file=${cleanFileName}`);
+                
+            } catch (error) {
+                console.error('Error loading file:', error);
+                mainContent.innerHTML = `
+                    <div class="breadcrumb">
+                        <a href="${baseUrl}/">Home</a>
+                        <span class="breadcrumb-separator">›</span>
+                        <a href="${baseUrl}/?tab=${currentRepoKey}">${repos[currentRepoKey].title}</a>
+                        <span class="breadcrumb-separator">›</span>
+                        <span>${cleanFileName}</span>
+                    </div>
+                    <div class="markdown-content">
+                        <h1>Error Loading Content</h1>
+                        <p>Could not load the requested documentation file: ${error.message}</p>
+                    </div>`;
+            }
+        }
 
-// Auto-expand folders containing the active file
-document.addEventListener('DOMContentLoaded', function() {
-    const activeFile = document.querySelector('.file-item.active');
-    if (activeFile) {
-        let parent = activeFile.parentElement;
-        while (parent && !parent.classList.contains('sidebar')) {
-            if (parent.classList.contains('folder-content')) {
-                parent.style.display = 'block';
-                const toggle = parent.previousElementSibling;
-                if (toggle && toggle.classList.contains('folder-toggle')) {
-                    const icon = toggle.querySelector('i');
-                    if (icon) icon.textContent = '📂 ';
+        // Update table of contents
+        function updateTOC(headings) {
+            const tocSidebar = document.getElementById('tocSidebar');
+            
+            let tocHTML = `
+                <div class="toc-wrapper">
+                    <h6 class="toc-title">On This Page</h6>`;
+            
+            if (headings && headings.length > 0) {
+                tocHTML += '<ul class="toc-list">';
+                headings.forEach(heading => {
+                    tocHTML += `
+                        <li class="toc-item level-${heading.level}">
+                            <a href="#${heading.id}" class="toc-link" onclick="scrollToHeading('${heading.id}')">
+                                ${heading.text}
+                            </a>
+                        </li>`;
+                });
+                tocHTML += '</ul>';
+            } else {
+                tocHTML += '<p style="padding: 16px; color: var(--text-muted); font-size: 14px;">No headings found</p>';
+            }
+            
+            tocHTML += '</div>';
+            tocSidebar.innerHTML = tocHTML;
+        }
+
+        // Update active file in sidebar
+        function updateActiveFile(fileName) {
+            const navLinks = document.querySelectorAll('.nav-link');
+            navLinks.forEach(link => {
+                link.classList.remove('active');
+                if (link.onclick && link.onclick.toString().includes(fileName)) {
+                    link.classList.add('active');
+                }
+            });
+        }
+
+        // Scroll to heading
+        function scrollToHeading(id) {
+            const element = document.getElementById(id);
+            if (element) {
+                element.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        }
+
+        // Search functionality
+        async function performSearch() {
+            const query = document.getElementById('globalSearch').value.trim();
+            const resultsDiv = document.getElementById('searchResults');
+            
+            if (query.length < 2) {
+                resultsDiv.style.display = 'none';
+                return;
+            }
+            
+            resultsDiv.innerHTML = '<div class="search-result">Searching...</div>';
+            resultsDiv.style.display = 'block';
+            
+            let results = [];
+            
+            // Search repositories
+            Object.keys(repos).forEach(key => {
+                const repo = repos[key];
+                const repoTitle = repo.title;
+                const description = repo.description;
+                
+                if (repoTitle.toLowerCase().includes(query.toLowerCase()) ||
+                    description.toLowerCase().includes(query.toLowerCase())) {
+                    results.push({
+                        title: repoTitle,
+                        path: 'Repository',
+                        url: `${baseUrl}/?tab=${key}`,
+                        score: 10
+                    });
+                }
+            });
+            
+            // Search current repo files if a repo is selected
+            if (currentRepoKey && allFiles) {
+                allFiles.forEach(file => {
+                    const fileName = file.filename;
+                    const cleanFileName = fileName.replace(/\.md$/i, '');
+                    
+                    if (cleanFileName.toLowerCase().includes(query.toLowerCase())) {
+                        results.push({
+                            title: cleanFileName,
+                            path: file.path,
+                            url: `${baseUrl}/?tab=${currentRepoKey}&file=${cleanFileName}`,
+                            score: cleanFileName.toLowerCase() === query.toLowerCase() ? 9 : 7,
+                            action: () => loadFile(fileName)
+                        });
+                    }
+                });
+            }
+            
+            // Sort results by score
+            results.sort((a, b) => b.score - a.score);
+            
+            displaySearchResults(results.slice(0, 10));
+        }
+
+        // Display search results
+        function displaySearchResults(results) {
+            const resultsDiv = document.getElementById('searchResults');
+            
+            if (results.length === 0) {
+                resultsDiv.innerHTML = '<div class="search-result">No results found</div>';
+            } else {
+                resultsDiv.innerHTML = results.map((result, index) => `
+                    <div class="search-result" onclick="executeSearchAction(${index})">
+                        <div class="search-result-title">${result.title}</div>
+                        <div class="search-result-path">${result.path}</div>
+                    </div>
+                `).join('');
+                
+                // Store results for action execution
+                window.currentSearchResults = results;
+            }
+            
+            resultsDiv.style.display = 'block';
+        }
+
+        // Execute search result action
+        function executeSearchAction(index) {
+            const result = window.currentSearchResults[index];
+            if (result) {
+                if (result.action) {
+                    result.action();
+                } else if (result.url && result.url !== '#') {
+                    window.location.href = result.url;
+                }
+                document.getElementById('searchResults').style.display = 'none';
+                document.getElementById('globalSearch').value = '';
+            }
+        }
+
+        // Filter files in sidebar
+        function filterFiles() {
+            const query = document.getElementById('folderSearch').value.toLowerCase();
+            const fileItems = document.querySelectorAll('#fileList .nav-item');
+            
+            fileItems.forEach(item => {
+                const fileName = item.textContent.toLowerCase();
+                if (fileName.includes(query)) {
+                    item.style.display = 'block';
+                } else {
+                    item.style.display = 'none';
+                }
+            });
+        }
+
+        // Close search results when clicking outside
+        document.addEventListener('click', function(e) {
+            const searchContainer = document.querySelector('.search-container');
+            const resultsDiv = document.getElementById('searchResults');
+            
+            if (searchContainer && !searchContainer.contains(e.target)) {
+                resultsDiv.style.display = 'none';
+            }
+        });
+
+        // Handle search on Enter key
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Enter' && document.activeElement.id === 'globalSearch') {
+                const results = document.querySelectorAll('.search-result');
+                if (results.length > 0) {
+                    results[0].click();
                 }
             }
-            parent = parent.parentElement;
-        }
-    }
-});
+        });
 
-// Smooth scroll for TOC links
-document.querySelectorAll('.toc-list a').forEach(link => {
-    link.addEventListener('click', function(e) {
-        e.preventDefault();
-        const target = document.querySelector(this.getAttribute('href'));
-        if (target) {
-            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
-    });
-});
-</script>
+        // Handle browser back/forward buttons
+        window.addEventListener('popstate', function(e) {
+            location.reload();
+        });
 
+        // Handle internal markdown links dynamically
+        document.addEventListener('click', function(e) {
+            // Check if clicked element is a link
+            if (e.target.tagName === 'A' || e.target.closest('a')) {
+                const link = e.target.tagName === 'A' ? e.target : e.target.closest('a');
+                const href = link.getAttribute('href');
+                
+                // Check if it's an internal link with tab parameter (our markdown links)
+                if (href && href.includes('tab=') && href.includes('file=')) {
+                    e.preventDefault();
+                    
+                    // Extract tab and file from the URL
+                    const urlParams = new URLSearchParams(href.split('?')[1]);
+                    const tabName = urlParams.get('tab');
+                    const fileName = urlParams.get('file');
+                    
+                    if (tabName && fileName && tabName === currentRepoKey) {
+                        // Add .md extension if not present
+                        const fullFileName = fileName.endsWith('.md') ? fileName : fileName + '.md';
+                        loadFile(fullFileName);
+                    } else if (tabName && fileName) {
+                        // Different repository, navigate normally
+                        window.location.href = href;
+                    }
+                }
+            }
+        });
+    </script>
 </body>
 </html>
